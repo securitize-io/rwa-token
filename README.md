@@ -23,4 +23,6 @@ These programs limit the assumed necessary functionality to the support of permi
 
 ## Getting Started
 
+All transfer destinations, including non-associated token accounts, must be initialized with Token-2022's `ImmutableOwner` extension.
+
 This program is currently in development and not for active use. If you wish to contribute, please reach out to team [at] bridgesplit [dot] com.

@@ -1,5 +1,6 @@
 use crate::PolicyEngineErrors;
 use anchor_lang::prelude::*;
+use anchor_spl::token_2022::spl_token_2022::extension::immutable_owner::ImmutableOwner;
 use anchor_spl::token_2022::spl_token_2022::extension::transfer_hook::TransferHookAccount;
 use anchor_spl::token_2022::spl_token_2022::extension::BaseStateWithExtensions;
 use anchor_spl::token_2022::spl_token_2022::extension::StateWithExtensions;
@@ -77,6 +78,16 @@ pub fn assert_is_transferring(account: &AccountInfo) -> Result<()> {
         return Err(PolicyEngineErrors::InvalidCpiTransferProgram.into());
     }
 
+    Ok(())
+}
+
+pub fn assert_immutable_owner(account: &AccountInfo) -> Result<()> {
+    let account_data = account.try_borrow_data()?;
+    let token_account = StateWithExtensions::<Token2022Account>::unpack(&account_data)?;
+    require!(
+        token_account.get_extension::<ImmutableOwner>().is_ok(),
+        PolicyEngineErrors::MissingImmutableOwner
+    );
     Ok(())
 }
 
