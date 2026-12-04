@@ -5,6 +5,7 @@ use anchor_spl::token_2022::spl_token_2022::extension::transfer_hook::TransferHo
 use anchor_spl::token_2022::spl_token_2022::extension::BaseStateWithExtensions;
 use anchor_spl::token_2022::spl_token_2022::extension::StateWithExtensions;
 use anchor_spl::token_2022::spl_token_2022::state::Account as Token2022Account;
+use solana_curve25519::edwards::{validate_edwards, PodEdwardsPoint};
 use spl_tlv_account_resolution::pubkey_data::PubkeyData;
 use spl_tlv_account_resolution::{
     account::ExtraAccountMeta, seeds::Seed, state::ExtraAccountMetaList,
@@ -84,8 +85,10 @@ pub fn assert_is_transferring(account: &AccountInfo) -> Result<()> {
 pub fn assert_immutable_owner(account: &AccountInfo) -> Result<()> {
     let account_data = account.try_borrow_data()?;
     let token_account = StateWithExtensions::<Token2022Account>::unpack(&account_data)?;
+    // Pubkey::is_on_curve is unavailable on-chain; use the curve validation syscall.
     require!(
-        token_account.get_extension::<ImmutableOwner>().is_ok(),
+        !validate_edwards(&PodEdwardsPoint(token_account.base.owner.to_bytes()))
+            || token_account.get_extension::<ImmutableOwner>().is_ok(),
         PolicyEngineErrors::MissingImmutableOwner
     );
     Ok(())

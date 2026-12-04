@@ -4,19 +4,34 @@ import {
 	createSetAuthorityInstruction, ExtensionType,
 	getAccount, getAccountLen, getAssociatedTokenAddressSync, getImmutableOwner, TOKEN_2022_PROGRAM_ID,
 } from "@solana/spl-token";
-import { Keypair, type PublicKey, SystemProgram } from "@solana/web3.js";
+import { Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import { describe, expect, test } from "vitest";
-import { getSeizeTokensIx } from "../src";
+import { assetControllerProgramId, getSeizeTokensIx, getWalletIdentityAccountPda } from "../src";
 import { createPruningFixture } from "./helpers/pruning";
 
 type Fixture = Awaited<ReturnType<typeof createPruningFixture>>;
 
 const ata = (fixture: Fixture, owner: PublicKey) => getAssociatedTokenAddressSync(
-	fixture.mint, owner, false, TOKEN_2022_PROGRAM_ID,
+	fixture.mint, owner, true, TOKEN_2022_PROGRAM_ID,
 );
 const tokenAccount = (fixture: Fixture, address: PublicKey) => getAccount(
 	fixture.connection, address, "confirmed", TOKEN_2022_PROGRAM_ID,
 );
+
+async function attachOffCurveAuthority(fixture: Fixture, owner = fixture.recipient) {
+	const [authority] = PublicKey.findProgramAddressSync([
+		Buffer.from("immutable-owner-test"), fixture.mint.toBuffer(), owner.publicKey.toBuffer(),
+	], assetControllerProgramId);
+	expect(PublicKey.isOnCurve(authority.toBytes())).toBe(false);
+	const instruction = await fixture.client.identityRegistry.attachWalletToIdentity({
+		payer: fixture.payer.publicKey.toBase58(), authority: fixture.authority.publicKey.toBase58(),
+		assetMint: fixture.assetMint, owner: owner.publicKey.toBase58(), wallet: authority.toBase58(),
+	});
+	await fixture.send([instruction], [fixture.authority]);
+	// An off-curve authority need not have an allocated account to receive tokens.
+	expect(await fixture.connection.getAccountInfo(authority, "confirmed")).toBeNull();
+	return authority;
+}
 
 async function createDestination(fixture: Fixture, owner: PublicKey, immutable: boolean) {
 	const account = Keypair.generate();
@@ -60,6 +75,13 @@ async function seize(fixture: Fixture, destination: PublicKey) {
 	));
 	if (!destinationMeta) throw new Error("Seizure destination is missing");
 	destinationMeta.pubkey = destination;
+	const walletIdentityMeta = instructions[instructions.length - 1].keys.find(meta => meta.pubkey.equals(
+		getWalletIdentityAccountPda(fixture.assetMint, fixture.recipient.publicKey.toBase58()),
+	));
+	if (!walletIdentityMeta) throw new Error("Recipient wallet identity is missing");
+	walletIdentityMeta.pubkey = getWalletIdentityAccountPda(
+		fixture.assetMint, (await tokenAccount(fixture, destination)).owner.toBase58(),
+	);
 	return fixture.send(instructions, [fixture.authority]);
 }
 
@@ -100,12 +122,36 @@ describe("immutable transfer destinations", () => {
 		expect((await fixture.readTracker(fixture.recipient)).totalAmount.toNumber()).toBe(4);
 	}, 90_000);
 
-	test("rejects non-associated destinations without an initialized ImmutableOwner extension", async () => {
+	test("rejects on-curve authorities without an initialized ImmutableOwner extension", async () => {
 		const fixture = await createPruningFixture({ us: 0, nonUs: 0 });
 		await fixture.issue([0]);
 		const destination = await createDestination(fixture, fixture.recipient.publicKey, false);
 		const before = await snapshot(fixture, [destination]);
 		await expectProgramError(transfer(fixture, destination, 4n), "MissingImmutableOwner");
+		expect(await snapshot(fixture, [destination])).toEqual(before);
+	}, 90_000);
+
+	test.each([false, true])("allows off-curve authorities with ImmutableOwner=%s", async immutable => {
+		const fixture = await createPruningFixture({ us: 0, nonUs: 0 });
+		await fixture.issue([0]);
+		const authority = await attachOffCurveAuthority(fixture);
+		const destination = await createDestination(fixture, authority, immutable);
+		// The token account is on-curve: the exemption must inspect its authority instead.
+		expect(PublicKey.isOnCurve(destination.toBytes())).toBe(true);
+		await transfer(fixture, destination, 4n);
+		expect((await tokenAccount(fixture, destination)).amount).toBe(4n);
+		expect((await fixture.readTracker()).totalAmount.toNumber()).toBe(6);
+		expect((await fixture.readTracker(fixture.recipient)).totalAmount.toNumber()).toBe(4);
+	}, 90_000);
+
+	test("still enforces identity locks for off-curve authorities", async () => {
+		const fixture = await createPruningFixture({ us: 0, nonUs: 0 });
+		await fixture.issue([0]);
+		await lockAll(fixture);
+		const authority = await attachOffCurveAuthority(fixture);
+		const destination = await createDestination(fixture, authority, false);
+		const before = await snapshot(fixture, [destination]);
+		await expectProgramError(transfer(fixture, destination, 4n), "TokensLocked");
 		expect(await snapshot(fixture, [destination])).toEqual(before);
 	}, 90_000);
 
@@ -145,7 +191,7 @@ describe("immutable transfer destinations", () => {
 		expect(await snapshot(fixture, [immutable])).toEqual(moved);
 	}, 90_000);
 
-	test("requires immutable ownership for permanent-delegate transfers", async () => {
+	test("requires immutable ownership for permanent-delegate transfers to on-curve authorities", async () => {
 		const fixture = await createPruningFixture({ us: 0, nonUs: 0 });
 		await fixture.issue([0]);
 		await lockAll(fixture);
@@ -156,6 +202,31 @@ describe("immutable transfer destinations", () => {
 		expect(await snapshot(fixture, [mutable, immutable])).toEqual(before);
 		await seize(fixture, immutable);
 		expect((await tokenAccount(fixture, immutable)).amount).toBe(10n);
+		expect((await fixture.readTracker()).totalAmount.toNumber()).toBe(0);
+		expect((await fixture.readTracker(fixture.recipient)).totalAmount.toNumber()).toBe(10);
+	}, 90_000);
+
+	test("allows same-identity transfers to mutable accounts with off-curve authorities", async () => {
+		const fixture = await createPruningFixture({ us: 0, nonUs: 0 });
+		await fixture.issue([0]);
+		await lockAll(fixture);
+		const authority = await attachOffCurveAuthority(fixture, fixture.sender);
+		const destination = await createDestination(fixture, authority, false);
+		const trackerBefore = await fixture.readTracker();
+		await transfer(fixture, destination, 10n);
+		expect((await tokenAccount(fixture, ata(fixture, fixture.sender.publicKey))).amount).toBe(0n);
+		expect((await tokenAccount(fixture, destination)).amount).toBe(10n);
+		expect(await fixture.readTracker()).toEqual(trackerBefore);
+	}, 90_000);
+
+	test("allows permanent-delegate transfers to mutable accounts with off-curve authorities", async () => {
+		const fixture = await createPruningFixture({ us: 0, nonUs: 0 });
+		await fixture.issue([0]);
+		await lockAll(fixture);
+		const authority = await attachOffCurveAuthority(fixture);
+		const destination = await createDestination(fixture, authority, false);
+		await seize(fixture, destination);
+		expect((await tokenAccount(fixture, destination)).amount).toBe(10n);
 		expect((await fixture.readTracker()).totalAmount.toNumber()).toBe(0);
 		expect((await fixture.readTracker(fixture.recipient)).totalAmount.toNumber()).toBe(10);
 	}, 90_000);

@@ -21,7 +21,7 @@ pub struct ExecuteTransferHook<'info> {
         token::mint = asset_mint,
         token::token_program = anchor_spl::token_interface::spl_token_2022::id(),
     )]
-    // Any token account with ImmutableOwner is allowed; enforced in the handler.
+    // On-curve token authorities require ImmutableOwner; off-curve authorities are exempt.
     pub destination_account: Box<InterfaceAccount<'info, TokenAccount>>,
     /// CHECK: can be any account
     pub owner_delegate: UncheckedAccount<'info>,
@@ -58,7 +58,7 @@ pub fn handler(ctx: Context<ExecuteTransferHook>, amount: u64) -> Result<()> {
 
     assert_is_transferring(&ctx.accounts.source_account.to_account_info())?;
     assert_is_transferring(&ctx.accounts.destination_account.to_account_info())?;
-    // Apply to every destination, including self-transfers and permanent-delegate transfers.
+    // Validate the destination's token authority, including self-transfers and permanent-delegate transfers.
     assert_immutable_owner(&ctx.accounts.destination_account.to_account_info())?;
 
     require!(
