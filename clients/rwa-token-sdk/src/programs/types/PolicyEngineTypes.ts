@@ -1979,6 +1979,11 @@ export type PolicyEngine = {
       "code": 6063,
       "name": "invalidLockPeriod",
       "msg": "Holding period must be nonnegative"
+    },
+    {
+      "code": 6064,
+      "name": "missingImmutableOwner",
+      "msg": "Destination token account must have the ImmutableOwner extension"
     }
   ],
   "types": [

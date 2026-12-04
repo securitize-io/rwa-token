@@ -97,4 +97,6 @@ pub enum PolicyEngineErrors {
     CounterLimitIndexNotFound,
     #[msg("Holding period must be nonnegative")]
     InvalidLockPeriod,
+    #[msg("Destination token account must have the ImmutableOwner extension")]
+    MissingImmutableOwner,
 }
