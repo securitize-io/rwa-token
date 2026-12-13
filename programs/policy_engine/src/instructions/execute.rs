@@ -204,13 +204,13 @@ pub fn handler(ctx: Context<ExecuteTransferHook>, amount: u64) -> Result<()> {
 
 
     if !is_permanent_delegate && !self_transfer {
-        let decreased_counters = if source_balance == 0 {
+        let decreased_counters = if amount > 0 && source_balance == 0 {
             // source has 0 balance
             policy_engine_account.decrease_holders_count(&source_identity_account.levels, source_identity_account.country)?
         } else {
             vec![]
         };
-        let increased_counters = if destination_balance == amount {
+        let increased_counters = if amount > 0 && destination_balance == amount {
             // destination has 0 balance
             policy_engine_account
                 .increase_holders_count(&destination_identity_account.levels, destination_identity_account.country)?

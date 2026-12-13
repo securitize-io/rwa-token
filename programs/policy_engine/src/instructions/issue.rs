@@ -90,7 +90,7 @@ pub fn handler(
     // Match manual pruning: count retained old records, excluding the new issuance.
     let remaining_count = previous_count - removed_count;
 
-    if tracker_account.total_amount == amount {
+    if amount > 0 && tracker_account.total_amount == amount {
         let changed_counters = ctx.accounts.policy_engine.increase_holders_count(
             &ctx.accounts.identity_account.levels,
             ctx.accounts.identity_account.country,
