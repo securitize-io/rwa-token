@@ -23,6 +23,7 @@
     },
     "exclude": [
         "tests", // Add this line to exclude the "tests" directory from the build output
+        "scripts",
         "dist",
         "node_modules"
     ]

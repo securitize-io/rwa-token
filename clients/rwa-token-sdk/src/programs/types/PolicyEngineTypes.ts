@@ -1984,6 +1984,11 @@ export type PolicyEngine = {
       "code": 6064,
       "name": "missingImmutableOwner",
       "msg": "Destination token account must have the ImmutableOwner extension"
+    },
+    {
+      "code": 6065,
+      "name": "counterInUse",
+      "msg": "Counter is named by a counter limit"
     }
   ],
   "types": [

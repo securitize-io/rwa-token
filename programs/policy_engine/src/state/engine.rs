@@ -219,6 +219,19 @@ pub enum CounterLimit {
 }
 
 impl CounterLimit {
+    /// Counter ids this limit refers to; every one of them must exist.
+    pub fn counter_ids(&self) -> Vec<u8> {
+        match self {
+            CounterLimit::HoldersLimit { counter_id, .. } => vec![*counter_id],
+            CounterLimit::GroupedHoldersLimit { counters, .. } => counters.clone(),
+            CounterLimit::PercentageLimit {
+                higher_counter_id,
+                lower_counter_id,
+                ..
+            } => vec![*higher_counter_id, *lower_counter_id],
+        }
+    }
+
     pub fn get_space(&self) -> usize {
         match self {
             CounterLimit::GroupedHoldersLimit {
@@ -716,12 +729,12 @@ impl PolicyEngineAccount {
                     min: _,
                     counter_id,
                 } => {
-                    if incremented_counters.contains(&counter_id) {
+                    if incremented_counters.contains(counter_id) {
                         let counter = self
                             .counters
                             .iter()
                             .find(|counter| counter.id == *counter_id)
-                            .unwrap();
+                            .ok_or(PolicyEngineErrors::CounterIdNotFound)?;
                         if *max < counter.value {
                             return Err(PolicyEngineErrors::HoldersLimitExceeded.into());
                         }
@@ -738,7 +751,7 @@ impl PolicyEngineAccount {
                                 .counters
                                 .iter()
                                 .find(|counter| counter.id == *counter_id)
-                                .unwrap();
+                                .ok_or(PolicyEngineErrors::CounterIdNotFound)?;
                             if *max < counter.value {
                                 return Err(PolicyEngineErrors::HoldersLimitExceeded.into());
                             }
@@ -751,21 +764,27 @@ impl PolicyEngineAccount {
                     min_percentage,
                     max_percentage,
                 } => {
-                    if incremented_counters.contains(&higher_counter_id)
-                        || incremented_counters.contains(&lower_counter_id)
+                    if incremented_counters.contains(higher_counter_id)
+                        || incremented_counters.contains(lower_counter_id)
                     {
                         let higher_counter = self
                             .counters
                             .iter()
                             .find(|counter| counter.id == *higher_counter_id)
-                            .unwrap()
+                            .ok_or(PolicyEngineErrors::CounterIdNotFound)?
                             .value;
                         let lower_counter = self
                             .counters
                             .iter()
                             .find(|counter| counter.id == *lower_counter_id)
-                            .unwrap()
+                            .ok_or(PolicyEngineErrors::CounterIdNotFound)?
                             .value;
+
+                        // A percentage of an empty higher counter is undefined;
+                        // skip it instead of dividing by zero.
+                        if higher_counter == 0 {
+                            continue;
+                        }
 
                         let percent = lower_counter * 100 / higher_counter;
 
@@ -791,12 +810,12 @@ impl PolicyEngineAccount {
                     min,
                     counter_id,
                 } => {
-                    if decremented_counters.contains(&counter_id) {
+                    if decremented_counters.contains(counter_id) {
                         let counter = self
                             .counters
                             .iter()
                             .find(|counter| counter.id == *counter_id)
-                            .unwrap();
+                            .ok_or(PolicyEngineErrors::CounterIdNotFound)?;
                         if *min > counter.value {
                             return Err(PolicyEngineErrors::HoldersLimitExceeded.into());
                         }
@@ -813,7 +832,7 @@ impl PolicyEngineAccount {
                                 .counters
                                 .iter()
                                 .find(|counter| counter.id == *counter_id)
-                                .unwrap();
+                                .ok_or(PolicyEngineErrors::CounterIdNotFound)?;
                             if *min > counter.value {
                                 return Err(PolicyEngineErrors::HoldersLimitExceeded.into());
                             }
@@ -826,21 +845,27 @@ impl PolicyEngineAccount {
                     min_percentage,
                     max_percentage,
                 } => {
-                    if decremented_counters.contains(&higher_counter_id)
-                        || decremented_counters.contains(&lower_counter_id)
+                    if decremented_counters.contains(higher_counter_id)
+                        || decremented_counters.contains(lower_counter_id)
                     {
                         let higher_counter = self
                             .counters
                             .iter()
                             .find(|counter| counter.id == *higher_counter_id)
-                            .unwrap()
+                            .ok_or(PolicyEngineErrors::CounterIdNotFound)?
                             .value;
                         let lower_counter = self
                             .counters
                             .iter()
                             .find(|counter| counter.id == *lower_counter_id)
-                            .unwrap()
+                            .ok_or(PolicyEngineErrors::CounterIdNotFound)?
                             .value;
+
+                        // A percentage of an empty higher counter is undefined;
+                        // skip it instead of dividing by zero.
+                        if higher_counter == 0 {
+                            continue;
+                        }
 
                         let percent = lower_counter * 100 / higher_counter;
 
@@ -995,19 +1020,52 @@ impl PolicyEngineAccount {
         removed_counters: Vec<u8>,
         added_counters: Vec<Counter>,
     ) -> Result<i32> {
+        // Validate everything before mutating so a rejected update is a no-op.
+        let mut removed_ids: Vec<u8> = Vec::with_capacity(removed_counters.len());
+        for removed_counter in removed_counters.iter() {
+            let exists = self.counters.iter().any(|c| c.id == *removed_counter);
+            if !exists || removed_ids.contains(removed_counter) {
+                return Err(PolicyEngineErrors::CounterIdNotFound.into());
+            }
+            removed_ids.push(*removed_counter);
+        }
+
+        let mut added_ids: Vec<u8> = Vec::with_capacity(added_counters.len());
+        for added_counter in added_counters.iter() {
+            let survives = self
+                .counters
+                .iter()
+                .any(|c| c.id == added_counter.id && !removed_ids.contains(&c.id));
+            if survives || added_ids.contains(&added_counter.id) {
+                return Err(PolicyEngineErrors::CounterIdAlreadyExists.into());
+            }
+            added_ids.push(added_counter.id);
+        }
+
+        // A limit may only name counters that exist after the update: removing a
+        // named counter is allowed only when this call re-adds a counter with its id.
+        for removed_id in removed_ids.iter() {
+            let named = self
+                .counter_limits
+                .iter()
+                .any(|limit| limit.counter_ids().contains(removed_id));
+            if named && !added_ids.contains(removed_id) {
+                return Err(PolicyEngineErrors::CounterInUse.into());
+            }
+        }
 
         let mut space: i32 = 0;
 
-        for removed_counter in removed_counters.iter() {
-            let pos = self.counters.iter().position(|c| c.id == *removed_counter)
+        for removed_id in removed_ids.iter() {
+            let pos = self
+                .counters
+                .iter()
+                .position(|c| c.id == *removed_id)
                 .ok_or(PolicyEngineErrors::CounterIdNotFound)?;
             space -= self.counters.remove(pos).get_space() as i32;
         }
 
         for added_counter in added_counters {
-            if self.counters.iter().any(|c| c.id == added_counter.id) {
-                return Err(PolicyEngineErrors::CounterIdAlreadyExists.into());
-            }
             space += added_counter.get_space() as i32;
             self.counters.push(added_counter);
         }
@@ -1020,6 +1078,16 @@ impl PolicyEngineAccount {
         removed_counter_limits: Vec<u8>,
         added_counter_limits: Vec<CounterLimit>,
     ) -> Result<i32> {
+        // Every counter a new limit names must already exist. Validate before
+        // mutating so a rejected update is a no-op.
+        for limit in added_counter_limits.iter() {
+            for counter_id in limit.counter_ids() {
+                if !self.counters.iter().any(|c| c.id == counter_id) {
+                    return Err(PolicyEngineErrors::CounterIdNotFound.into());
+                }
+            }
+        }
+
         let mut space: i32 = -removed_counter_limits
             .iter()
             .rev()
@@ -1374,5 +1442,182 @@ mod tests {
             assert_eq!(error, error!(PolicyEngineErrors::InvalidLockPeriod));
             assert_eq!(policy.try_to_vec().unwrap(), before);
         }
+    }
+}
+
+#[cfg(test)]
+mod counter_limit_tests {
+    use super::*;
+
+    fn counter(id: u8, value: u64, country: u8) -> Counter {
+        Counter {
+            value,
+            id,
+            identity_filter: IdentityFilter::Simple(FilterInner::Single(FilterData {
+                level: FilterLevel::Country(country),
+                target: FilterTarget::Sender,
+                mode: FilterMode::Include,
+            })),
+        }
+    }
+
+    fn grouped(ids: &[u8]) -> CounterLimit {
+        CounterLimit::GroupedHoldersLimit {
+            max: 10,
+            min: 0,
+            counters: ids.to_vec(),
+        }
+    }
+
+    fn percentage(higher: u8, lower: u8, min: u8, max: u8) -> CounterLimit {
+        CounterLimit::PercentageLimit {
+            higher_counter_id: higher,
+            lower_counter_id: lower,
+            min_percentage: min,
+            max_percentage: max,
+        }
+    }
+
+    fn holders(counter_id: u8) -> CounterLimit {
+        CounterLimit::HoldersLimit {
+            max: 10,
+            min: 0,
+            counter_id,
+        }
+    }
+
+    fn engine_with(counters: Vec<Counter>, limits: Vec<CounterLimit>) -> PolicyEngineAccount {
+        let mut engine = PolicyEngineAccount::new(Pubkey::default(), Pubkey::default());
+        engine.update_counters(vec![], counters).unwrap();
+        engine.update_counter_limits(vec![], limits).unwrap();
+        engine
+    }
+
+    #[test]
+    fn rejects_limit_that_names_missing_counter() {
+        let mut engine = engine_with(vec![counter(1, 0, 1)], vec![]);
+        let before = engine.try_to_vec().unwrap();
+        for bad in [
+            holders(7),
+            grouped(&[1, 7]),
+            percentage(1, 7, 0, 50),
+            percentage(7, 1, 0, 50),
+        ] {
+            let err = engine.update_counter_limits(vec![], vec![bad]).unwrap_err();
+            assert_eq!(err, PolicyEngineErrors::CounterIdNotFound.into());
+        }
+        assert_eq!(engine.try_to_vec().unwrap(), before);
+    }
+
+    #[test]
+    fn rejects_removing_counter_named_by_limit_without_mutation() {
+        let mut engine = engine_with(
+            vec![counter(1, 0, 1), counter(2, 0, 2)],
+            vec![grouped(&[1, 2])],
+        );
+        let before = engine.try_to_vec().unwrap();
+        let err = engine.update_counters(vec![2], vec![]).unwrap_err();
+        assert_eq!(err, PolicyEngineErrors::CounterInUse.into());
+        assert_eq!(engine.try_to_vec().unwrap(), before);
+        assert_eq!(engine.counters.len(), 2);
+    }
+
+    #[test]
+    fn allows_re_adding_named_counter_in_same_call() {
+        let mut engine = engine_with(vec![counter(1, 0, 1)], vec![grouped(&[1])]);
+        engine
+            .update_counters(vec![1], vec![counter(1, 5, 9)])
+            .unwrap();
+        assert_eq!(engine.counters.len(), 1);
+        assert_eq!(engine.counters[0].id, 1);
+        assert_eq!(engine.counters[0].value, 5);
+    }
+
+    #[test]
+    fn allows_removing_named_counter_after_limit_removed() {
+        let mut engine = engine_with(vec![counter(1, 0, 1)], vec![percentage(1, 1, 0, 100)]);
+        engine.update_counter_limits(vec![0], vec![]).unwrap();
+        engine.update_counters(vec![1], vec![]).unwrap();
+        assert!(engine.counters.is_empty());
+    }
+
+    #[test]
+    fn allows_removing_unnamed_counter() {
+        let mut engine = engine_with(
+            vec![counter(1, 0, 1), counter(2, 0, 2)],
+            vec![grouped(&[1])],
+        );
+        engine.update_counters(vec![2], vec![]).unwrap();
+        assert_eq!(engine.counters.len(), 1);
+        assert_eq!(engine.counters[0].id, 1);
+    }
+
+    #[test]
+    fn rejects_duplicate_added_counter_without_mutation() {
+        let mut engine = engine_with(vec![counter(1, 0, 1)], vec![]);
+        let before = engine.try_to_vec().unwrap();
+        let err = engine
+            .update_counters(vec![1], vec![counter(2, 0, 2), counter(2, 0, 3)])
+            .unwrap_err();
+        assert_eq!(err, PolicyEngineErrors::CounterIdAlreadyExists.into());
+        assert_eq!(engine.try_to_vec().unwrap(), before);
+    }
+
+    #[test]
+    fn percentage_limit_with_empty_higher_counter_does_not_panic() {
+        let mut engine = engine_with(
+            vec![counter(1, 0, 1), counter(2, 0, 2)],
+            vec![percentage(1, 2, 0, 50)],
+        );
+        // Incrementing the lower counter leaves the higher counter at zero.
+        let incremented = engine.increase_holders_count(&[], 2).unwrap();
+        engine.enforce_counters_on_increment(&incremented).unwrap();
+        // A decrement reports the (now empty) higher counter as changed.
+        engine.enforce_counters_on_decrement(&[1]).unwrap();
+    }
+
+    #[test]
+    fn legacy_dangling_grouped_limit_returns_error_instead_of_panicking() {
+        let mut engine = engine_with(vec![counter(1, 0, 1)], vec![]);
+        // Simulate a limit persisted before write-time validation existed.
+        engine.counter_limits.push(grouped(&[1, 7]));
+        let err = engine.enforce_counters_on_increment(&[1]).unwrap_err();
+        assert_eq!(err, PolicyEngineErrors::CounterIdNotFound.into());
+    }
+
+    #[test]
+    fn legacy_dangling_percentage_limit_returns_error_instead_of_panicking() {
+        let mut engine = engine_with(vec![counter(1, 0, 1)], vec![]);
+        engine.counter_limits.push(percentage(1, 7, 0, 50));
+        let err = engine.enforce_counters_on_increment(&[1]).unwrap_err();
+        assert_eq!(err, PolicyEngineErrors::CounterIdNotFound.into());
+        let err = engine.enforce_counters_on_decrement(&[1]).unwrap_err();
+        assert_eq!(err, PolicyEngineErrors::CounterIdNotFound.into());
+    }
+
+    #[test]
+    fn legacy_dangling_holders_limit_returns_error_instead_of_panicking() {
+        let mut engine = engine_with(vec![counter(1, 0, 1)], vec![]);
+        engine.counter_limits.push(holders(7));
+        let err = engine.enforce_counters_on_increment(&[7]).unwrap_err();
+        assert_eq!(err, PolicyEngineErrors::CounterIdNotFound.into());
+        let err = engine.enforce_counters_on_decrement(&[7]).unwrap_err();
+        assert_eq!(err, PolicyEngineErrors::CounterIdNotFound.into());
+    }
+
+    #[test]
+    fn percentage_limit_is_enforced_when_higher_counter_has_holders() {
+        let engine = engine_with(
+            vec![counter(1, 10, 1), counter(2, 9, 2)],
+            vec![percentage(1, 2, 0, 50)],
+        );
+        let err = engine.enforce_counters_on_increment(&[2]).unwrap_err();
+        assert_eq!(err, PolicyEngineErrors::PercentageLimitExceeded.into());
+
+        let under_limit = engine_with(
+            vec![counter(1, 10, 1), counter(2, 4, 2)],
+            vec![percentage(1, 2, 0, 50)],
+        );
+        under_limit.enforce_counters_on_increment(&[2]).unwrap();
     }
 }

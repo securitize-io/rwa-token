@@ -1978,6 +1978,11 @@
       "code": 6064,
       "name": "MissingImmutableOwner",
       "msg": "Destination token account must have the ImmutableOwner extension"
+    },
+    {
+      "code": 6065,
+      "name": "CounterInUse",
+      "msg": "Counter is named by a counter limit"
     }
   ],
   "types": [

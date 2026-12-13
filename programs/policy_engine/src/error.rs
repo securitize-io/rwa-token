@@ -99,4 +99,6 @@ pub enum PolicyEngineErrors {
     InvalidLockPeriod,
     #[msg("Destination token account must have the ImmutableOwner extension")]
     MissingImmutableOwner,
+    #[msg("Counter is named by a counter limit")]
+    CounterInUse,
 }
