@@ -116,6 +116,26 @@ pub enum FilterInner {
     Multiple(FilterComparison, #[max_len(0)] Vec<FilterData>),
 }
 
+#[derive(Default)]
+struct MatchedEndpoints {
+    sender: bool,
+    receiver: bool,
+}
+
+impl MatchedEndpoints {
+    fn combine(comparison: &FilterComparison, matches: impl Iterator<Item = Self>) -> Self {
+        let mut endpoints = Self::default();
+        for matched in matches {
+            if *comparison == FilterComparison::And && !matched.sender && !matched.receiver {
+                return Self::default();
+            }
+            endpoints.sender |= matched.sender;
+            endpoints.receiver |= matched.receiver;
+        }
+        endpoints
+    }
+}
+
 #[derive(
     AnchorDeserialize, AnchorSerialize, Clone, InitSpace, Debug, Serialize, Deserialize, PartialEq,
 )]
@@ -633,22 +653,37 @@ impl PolicyEngineAccount {
                     }
                 }
                 PolicyType::MinMaxBalance { min, max } => {
-                    if !self_transfer && self
-                        .enforce_filters_on_transfer(
-                            source_identity,
-                            source_country,
-                            destination_identity,
-                            destination_country,
-                            &policy.identity_filter,
-                        )
-                        .is_ok()
+                    // A sender may exit in full or reduce a balance above the cap.
+                    let sender_below_min =
+                        !is_platform_wallet && source_balance != 0 && source_balance < *min;
+                    let receiver_below_min = !is_platform_wallet && destination_balance < *min;
+                    let receiver_above_max = destination_balance > *max;
+                    if self_transfer
+                        || !(sender_below_min || receiver_below_min || receiver_above_max)
                     {
-                        if source_balance < *min || destination_balance < *min {
-                            get_custom_error(policy.custom_error, PolicyEngineErrors::MinBalanceExceeded)?;
-                        }
-                        if source_balance > *max || destination_balance > *max {
-                            get_custom_error(policy.custom_error, PolicyEngineErrors::MaxBalanceExceeded)?;
-                        }
+                        continue;
+                    }
+
+                    let matched = self.match_balance_filter_endpoints(
+                        source_identity,
+                        source_country,
+                        destination_identity,
+                        destination_country,
+                        &policy.identity_filter,
+                    );
+                    if (matched.sender && sender_below_min)
+                        || (matched.receiver && receiver_below_min)
+                    {
+                        get_custom_error(
+                            policy.custom_error,
+                            PolicyEngineErrors::MinBalanceExceeded,
+                        )?;
+                    }
+                    if matched.receiver && receiver_above_max {
+                        get_custom_error(
+                            policy.custom_error,
+                            PolicyEngineErrors::MaxBalanceExceeded,
+                        )?;
                     }
                 }
                 PolicyType::BlockFlowbackEndTime { time } => {
@@ -1183,6 +1218,62 @@ impl PolicyEngineAccount {
         }
     }
 
+    fn match_balance_filter_endpoints(
+        &self,
+        identity_sender: &[IdentityLevel],
+        country_sender: u8,
+        identity_receiver: &[IdentityLevel],
+        country_receiver: u8,
+        filter: &IdentityFilter,
+    ) -> MatchedEndpoints {
+        let filter = match filter {
+            IdentityFilter::Simple(filter) => filter,
+            IdentityFilter::IfThen(condition, then_filter) => {
+                // The condition gates the rule. The consequent selects its endpoints.
+                if self
+                    .enforce_inner_filter(
+                        identity_sender,
+                        country_sender,
+                        identity_receiver,
+                        country_receiver,
+                        condition,
+                    )
+                    .is_err()
+                {
+                    return MatchedEndpoints::default();
+                }
+                then_filter
+            }
+        };
+
+        let match_endpoints = |filter: &FilterData| {
+            let sender = filter.target != FilterTarget::Receiver
+                && self
+                    .match_data(identity_sender, country_sender, filter)
+                    .is_ok();
+            let receiver = filter.target != FilterTarget::Sender
+                && self
+                    .match_data(identity_receiver, country_receiver, filter)
+                    .is_ok();
+
+            if filter.target == FilterTarget::BothAnd && !(sender && receiver) {
+                return MatchedEndpoints::default();
+            }
+            MatchedEndpoints { sender, receiver }
+        };
+
+        match filter {
+            FilterInner::Single(filter) => match_endpoints(filter),
+            FilterInner::Tuple(first, comparison, second) => MatchedEndpoints::combine(
+                comparison,
+                [first, second].iter().copied().map(match_endpoints),
+            ),
+            FilterInner::Multiple(comparison, filters) => {
+                MatchedEndpoints::combine(comparison, filters.iter().map(match_endpoints))
+            }
+        }
+    }
+
     fn match_filter_data_and_target(
         &self,
         identity_sender: &[IdentityLevel],
@@ -1619,5 +1710,175 @@ mod counter_limit_tests {
             vec![percentage(1, 2, 0, 50)],
         );
         under_limit.enforce_counters_on_increment(&[2]).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod balance_policy_tests {
+    use super::*;
+
+    fn country_filter(country: u8, target: FilterTarget) -> FilterData {
+        FilterData {
+            level: FilterLevel::Country(country),
+            target,
+            mode: FilterMode::Include,
+        }
+    }
+
+    fn minmax_engine(identity_filter: IdentityFilter) -> PolicyEngineAccount {
+        let mut engine = PolicyEngineAccount::new(Pubkey::default(), Pubkey::default());
+        engine.policies.push(Policy {
+            hash: String::new(),
+            identity_filter,
+            policy_type: PolicyType::MinMaxBalance { min: 10, max: 100 },
+            custom_error: 0,
+        });
+        engine
+    }
+
+    fn minmax_engine_for_target(target: FilterTarget) -> PolicyEngineAccount {
+        minmax_engine(IdentityFilter::Simple(FilterInner::Single(country_filter(
+            2, target,
+        ))))
+    }
+
+    #[test]
+    fn receiver_targeted_limits_ignore_sender_balance() {
+        let engine = minmax_engine_for_target(FilterTarget::Receiver);
+        engine
+            .enforce_policy(10, 0, &[], 1, &[], 2, 240, 10, false, false)
+            .unwrap();
+        engine
+            .enforce_policy(10, 0, &[], 2, &[], 2, 5, 10, false, false)
+            .unwrap();
+        engine
+            .enforce_policy(5, 0, &[], 2, &[], 1, 5, 5, false, false)
+            .unwrap();
+
+        assert_eq!(
+            engine.enforce_policy(5, 0, &[], 2, &[], 2, 10, 5, false, false),
+            Err(PolicyEngineErrors::MinBalanceExceeded.into())
+        );
+        assert_eq!(
+            engine.enforce_policy(10, 0, &[], 1, &[], 2, 240, 101, false, false),
+            Err(PolicyEngineErrors::MaxBalanceExceeded.into())
+        );
+    }
+
+    #[test]
+    fn sender_targeted_floor_allows_full_exit_and_ignores_recipient_cap() {
+        let engine = minmax_engine_for_target(FilterTarget::Sender);
+        engine
+            .enforce_policy(50, 0, &[], 2, &[], 2, 0, 101, false, false)
+            .unwrap();
+        assert_eq!(
+            engine.enforce_policy(45, 0, &[], 2, &[], 2, 5, 45, false, false),
+            Err(PolicyEngineErrors::MinBalanceExceeded.into())
+        );
+    }
+
+    #[test]
+    fn both_and_requires_both_matches_and_allows_sender_to_reduce_balance() {
+        let engine = minmax_engine_for_target(FilterTarget::BothAnd);
+        engine
+            .enforce_policy(10, 0, &[], 2, &[], 2, 240, 10, false, false)
+            .unwrap();
+        engine
+            .enforce_policy(50, 0, &[], 2, &[], 2, 0, 50, false, false)
+            .unwrap();
+        engine
+            .enforce_policy(5, 0, &[], 2, &[], 1, 5, 101, false, false)
+            .unwrap();
+        engine
+            .enforce_policy(5, 0, &[], 1, &[], 2, 5, 101, false, false)
+            .unwrap();
+        assert_eq!(
+            engine.enforce_policy(5, 0, &[], 2, &[], 2, 0, 5, false, false),
+            Err(PolicyEngineErrors::MinBalanceExceeded.into())
+        );
+        assert_eq!(
+            engine.enforce_policy(5, 0, &[], 2, &[], 2, 5, 101, false, false),
+            Err(PolicyEngineErrors::MinBalanceExceeded.into())
+        );
+    }
+
+    #[test]
+    fn both_or_applies_limits_only_to_matching_endpoints() {
+        let engine = minmax_engine_for_target(FilterTarget::BothOr);
+        engine
+            .enforce_policy(10, 0, &[], 2, &[], 1, 10, 101, false, false)
+            .unwrap();
+        engine
+            .enforce_policy(10, 0, &[], 1, &[], 2, 5, 10, false, false)
+            .unwrap();
+        assert_eq!(
+            engine.enforce_policy(10, 0, &[], 1, &[], 2, 5, 101, false, false),
+            Err(PolicyEngineErrors::MaxBalanceExceeded.into())
+        );
+    }
+
+    #[test]
+    fn composite_filters_keep_the_endpoints_of_matching_conditions() {
+        let sender = country_filter(1, FilterTarget::Sender);
+        let receiver = country_filter(2, FilterTarget::Receiver);
+        let and = minmax_engine(IdentityFilter::Simple(FilterInner::Tuple(
+            sender.clone(),
+            FilterComparison::And,
+            receiver.clone(),
+        )));
+        let or = minmax_engine(IdentityFilter::Simple(FilterInner::Multiple(
+            FilterComparison::Or,
+            vec![sender, receiver],
+        )));
+
+        and.enforce_policy(10, 0, &[], 1, &[], 3, 5, 10, false, false)
+            .unwrap();
+        assert_eq!(
+            and.enforce_policy(10, 0, &[], 1, &[], 2, 5, 10, false, false),
+            Err(PolicyEngineErrors::MinBalanceExceeded.into())
+        );
+        assert_eq!(
+            or.enforce_policy(10, 0, &[], 1, &[], 2, 10, 101, false, false),
+            Err(PolicyEngineErrors::MaxBalanceExceeded.into())
+        );
+        or.enforce_policy(10, 0, &[], 1, &[], 3, 10, 101, false, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn conditional_filter_limits_only_endpoints_selected_by_the_consequent() {
+        let engine = minmax_engine(IdentityFilter::IfThen(
+            FilterInner::Single(country_filter(1, FilterTarget::Sender)),
+            FilterInner::Single(country_filter(2, FilterTarget::Receiver)),
+        ));
+        engine
+            .enforce_policy(10, 0, &[], 3, &[], 2, 5, 101, false, false)
+            .unwrap();
+        engine
+            .enforce_policy(10, 0, &[], 1, &[], 2, 5, 10, false, false)
+            .unwrap();
+        assert_eq!(
+            engine.enforce_policy(10, 0, &[], 1, &[], 2, 5, 101, false, false),
+            Err(PolicyEngineErrors::MaxBalanceExceeded.into())
+        );
+    }
+
+    #[test]
+    fn platform_wallet_skips_min_but_keeps_recipient_max() {
+        let engine = minmax_engine_for_target(FilterTarget::BothOr);
+        assert_eq!(
+            engine.enforce_policy(45, 0, &[], 2, &[], 1, 5, 45, false, false),
+            Err(PolicyEngineErrors::MinBalanceExceeded.into())
+        );
+        engine
+            .enforce_policy(45, 0, &[], 2, &[], 1, 5, 45, false, true)
+            .unwrap();
+        engine
+            .enforce_policy(5, 0, &[], 1, &[], 2, 50, 5, false, true)
+            .unwrap();
+        assert_eq!(
+            engine.enforce_policy(10, 0, &[], 1, &[], 2, 50, 101, false, true),
+            Err(PolicyEngineErrors::MaxBalanceExceeded.into())
+        );
     }
 }
