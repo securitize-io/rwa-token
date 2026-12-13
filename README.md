@@ -23,4 +23,6 @@ These programs limit the assumed necessary functionality to the support of permi
 
 ## Getting Started
 
+Transfer destinations with on-curve token authorities require Token-2022's `ImmutableOwner` extension; off-curve token authorities are exempt.
+
 This program is currently in development and not for active use. If you wish to contribute, please reach out to team [at] bridgesplit [dot] com.

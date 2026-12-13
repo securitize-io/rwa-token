@@ -1243,6 +1243,7 @@ dependencies = [
  "rwa_utils",
  "serde",
  "sha256",
+ "solana-curve25519",
  "spl-tlv-account-resolution 0.10.0",
  "spl-transfer-hook-interface 0.10.0",
 ]

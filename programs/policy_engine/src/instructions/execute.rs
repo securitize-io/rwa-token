@@ -1,5 +1,5 @@
 use crate::{
-    assert_is_transferring, verify_pda, PolicyEngineAccount, PolicyEngineErrors, Side, TrackerAccount, LOCKED_LEVEL, PLATFORM_WALLET_LEVEL
+    assert_immutable_owner, assert_is_transferring, verify_pda, PolicyEngineAccount, PolicyEngineErrors, Side, TrackerAccount, LOCKED_LEVEL, PLATFORM_WALLET_LEVEL
 };
 use anchor_lang::prelude::*;
 use anchor_spl::{token_2022::spl_token_2022::extension::permanent_delegate::PermanentDelegate, token_interface::{get_mint_extension_data, Mint, TokenAccount}};
@@ -21,7 +21,7 @@ pub struct ExecuteTransferHook<'info> {
         token::mint = asset_mint,
         token::token_program = anchor_spl::token_interface::spl_token_2022::id(),
     )]
-    // can be any token account, user must make sure it is an associated token account with relevant identity permissions
+    // On-curve token authorities require ImmutableOwner; off-curve authorities are exempt.
     pub destination_account: Box<InterfaceAccount<'info, TokenAccount>>,
     /// CHECK: can be any account
     pub owner_delegate: UncheckedAccount<'info>,
@@ -58,6 +58,8 @@ pub fn handler(ctx: Context<ExecuteTransferHook>, amount: u64) -> Result<()> {
 
     assert_is_transferring(&ctx.accounts.source_account.to_account_info())?;
     assert_is_transferring(&ctx.accounts.destination_account.to_account_info())?;
+    // Validate the destination's token authority, including self-transfers and permanent-delegate transfers.
+    assert_immutable_owner(&ctx.accounts.destination_account.to_account_info())?;
 
     require!(
         ctx.accounts.policy_engine_account.owner == &crate::id()

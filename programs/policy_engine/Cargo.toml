@@ -26,5 +26,6 @@ identity_registry = { path = "../identity_registry", features = ["no-entrypoint"
 serde = "1.0.210"
 num_enum = "0.7.2"
 sha256 = "1.5.0"
+solana-curve25519 = "2.2.14"
 spl-tlv-account-resolution = "0.10.0"
 spl-transfer-hook-interface = { version = "0.10.0" }

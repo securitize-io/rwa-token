@@ -1973,6 +1973,11 @@
       "code": 6063,
       "name": "InvalidLockPeriod",
       "msg": "Holding period must be nonnegative"
+    },
+    {
+      "code": 6064,
+      "name": "MissingImmutableOwner",
+      "msg": "Destination token account must have the ImmutableOwner extension"
     }
   ],
   "types": [
